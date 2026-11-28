@@ -121,7 +121,28 @@ jobs:
 
       - name: Add google-services.json (native push)
         if: env.HAS_GOOGLE_SERVICES == 'true'
-        run: echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > android/app/google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+
+      # Without this plugin the json above is ignored, no FCM token is ever
+      # issued, and closed-app notifications cannot be delivered.
+      - name: Apply google-services plugin (native push)
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        run: |
+          ROOT=android/build.gradle
+          APP=android/app/build.gradle
+          if [ ! -s android/app/google-services.json ]; then
+            echo "::error::google-services.json is empty — re-save the GOOGLE_SERVICES_JSON secret."
+            exit 1
+          fi
+          if ! grep -q "com.google.gms:google-services" "$ROOT"; then
+            sed -i "0,/dependencies {/s//dependencies {\n        classpath 'com.google.gms:google-services:4.4.2'/" "$ROOT"
+          fi
+          if ! grep -q "com.google.gms.google-services" "$APP"; then
+            printf "\napply plugin: 'com.google.gms.google-services'\n" >> "$APP"
+          fi
+          grep -n "google-services" "$ROOT" "$APP"
 
       - name: Capacitor sync
         run: npx cap sync android
