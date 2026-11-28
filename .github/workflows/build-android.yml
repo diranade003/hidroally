@@ -131,17 +131,58 @@ jobs:
 
       - name: Decode keystore
         if: env.HAS_KEYSTORE == 'true'
-        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/hidroally-release.jks
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          # Tolerate line-wrapped or padded Base64; a truncated value still
+          # fails the next step with an explicit message.
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > "$GITHUB_WORKSPACE/android/app/hidroally-release.jks"
+
+      # Turns a cryptic Gradle signing failure into a precise one: wrong
+      # Base64/password/alias is reported here, before the 2-minute build.
+      - name: Verify keystore secrets
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          KS="$GITHUB_WORKSPACE/android/app/hidroally-release.jks"
+          echo "Decoded keystore: $(wc -c < "$KS") bytes"
+          MAGIC=$(head -c 4 "$KS" | od -An -tx1 | tr -d ' \n')
+          case "$MAGIC" in
+            feedfeed) echo "Detected format: JKS" ;;
+            3082*) echo "Detected format: PKCS12" ;;
+            *)
+              echo "::error::KEYSTORE_BASE64 does not decode to a keystore (magic bytes: $MAGIC). Re-encode the .jks and copy the WHOLE Base64 value."
+              exit 1 ;;
+          esac
+          if ! keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" > /tmp/ks.txt 2>&1; then
+            tail -n 3 /tmp/ks.txt
+            echo "::error::KEYSTORE_PASSWORD does not open this keystore (or the Base64 is incomplete). Re-check the password against the same .jks with 'keytool -list -keystore file.jks -storepass <pw>'."
+            exit 1
+          fi
+          echo "Aliases found:"
+          grep -E 'PrivateKeyEntry|trustedCertEntry' /tmp/ks.txt || true
+          if ! grep -qF "$KEY_ALIAS" /tmp/ks.txt; then
+            echo "::error::KEY_ALIAS '$KEY_ALIAS' is not in this keystore. Use one of the aliases listed above."
+            exit 1
+          fi
 
       - name: Build signed release AAB
         if: env.HAS_KEYSTORE == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           cd android
+          # Passed through env so $, `, quotes or spaces in a password cannot
+          # be mangled by the shell before Gradle sees them.
           ./gradlew bundleRelease --no-daemon \
-            -Pandroid.injected.signing.store.file=$GITHUB_WORKSPACE/android/app/hidroally-release.jks \
-            -Pandroid.injected.signing.store.password="${{ secrets.KEYSTORE_PASSWORD }}" \
-            -Pandroid.injected.signing.key.alias="${{ secrets.KEY_ALIAS }}" \
-            -Pandroid.injected.signing.key.password="${{ secrets.KEY_PASSWORD }}"
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/hidroally-release.jks" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
 
       - name: Build debug AAB (no keystore secrets)
         if: env.HAS_KEYSTORE != 'true'
